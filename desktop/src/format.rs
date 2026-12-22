@@ -56,6 +56,38 @@ pub fn tr_contains(haystack: &str, needle: &str) -> bool {
     tr_lower(haystack).contains(&tr_lower(needle))
 }
 
+/// The first letters of the first and last name, e.g. "Işıl Naz Gündüz" → "IG".
+pub fn initials(name: &str) -> String {
+    let mut words = name.split_whitespace();
+    let first = words.next();
+    [first, words.next_back()]
+        .into_iter()
+        .flatten()
+        .filter_map(|word| word.chars().next())
+        .flat_map(|letter| {
+            if letter == 'i' {
+                'İ'.to_uppercase()
+            } else {
+                letter.to_uppercase()
+            }
+        })
+        .collect()
+}
+
+/// What a user is, from the server's roles; the one with the most say wins.
+pub fn role_text(roles: &[String]) -> &'static str {
+    let has = |role: &str| roles.iter().any(|r| r == role);
+    if has("admin") {
+        "Yönetici"
+    } else if has("staff") {
+        "Kasiyer"
+    } else if has("driver") {
+        "Sürücü"
+    } else {
+        ""
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +113,20 @@ mod tests {
         assert!(tr_contains("Işıl Gündüz", "ışıl"));
         assert!(tr_contains("İlker Çelik", "ilker"));
         assert!(!tr_contains("Işıl Gündüz", "isil"));
+    }
+    #[test]
+    fn initials_are_the_first_and_last_names_in_turkish_capitals() {
+        assert_eq!(initials("Işıl Naz Gündüz"), "IG");
+        assert_eq!(initials("ilker çelik"), "İÇ");
+        assert_eq!(initials(" ayse "), "A");
+        assert_eq!(initials(""), "");
+    }
+
+    #[test]
+    fn the_role_with_the_most_say_is_shown() {
+        let text = |roles: &[&str]| role_text(&roles.iter().map(|&r| r.to_owned()).collect::<Vec<_>>());
+        assert_eq!(text(&["driver", "admin"]), "Yönetici");
+        assert_eq!(text(&["staff"]), "Kasiyer");
+        assert_eq!(text(&["unknown"]), "");
     }
 }

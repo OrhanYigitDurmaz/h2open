@@ -1,10 +1,15 @@
-//! h2open desktop app (GPUI): the Kasa / satış screen, still with sample data.
+//! h2open desktop app (GPUI): the Kasa / satış screen, behind a login. Its products,
+//! customers and calls are still sample data.
 
+mod api;
 mod cart;
 mod counter;
 mod format;
+mod login;
+mod shell;
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use gpui::*;
 use gpui_component::{Root, Theme, ThemeMode, TitleBar};
@@ -19,9 +24,11 @@ const INTER: [&[u8]; 4] = [
 ];
 
 fn main() {
+    let client = Arc::new(api::Client::from_environment());
+    let shell_client = client.clone();
     gpui_platform::application()
         .with_assets(gpui_kit_assets::AllAssets)
-        .run(|cx| {
+        .run(move |cx| {
             cx.text_system()
                 .add_fonts(INTER.map(Cow::Borrowed).to_vec())
                 .expect("the bundled Inter files are valid fonts");
@@ -52,18 +59,23 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("h2open · Kasa".into()),
+                    title: Some("h2open".into()),
                     ..TitleBar::title_bar_options()
                 }),
                 // GNOME draws no title bar for Wayland apps, so the app draws its own.
                 window_decorations: Some(WindowDecorations::Client),
                 ..TitleBar::window_options()
             };
-            cx.open_window(options, |window, cx| {
-                let counter = cx.new(|cx| counter::Counter::new(window, cx));
+            cx.open_window(options, move |window, cx| {
+                let shell = cx.new(|cx| shell::Shell::new(shell_client, window, cx));
                 // Root draws the dialogs and notifications over the screen.
-                cx.new(|cx| Root::new(counter, window, cx))
+                cx.new(|cx| Root::new(shell, window, cx))
             })
             .detach_and_log_err(cx);
         });
+
+    // The window is closed: do not leave the login open on the server.
+    if let Some(token) = client.take_token() {
+        client.end_login(&token);
+    }
 }

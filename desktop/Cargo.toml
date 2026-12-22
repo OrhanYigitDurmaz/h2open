@@ -6,8 +6,11 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]
+gethostname = "1.1.0"
 gpui = "0.3.0"
 gpui-component = "1.1.0"
 gpui-kit-assets = "1.1.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 jiff = "1.1.1"
+serde_json = "1.0.157"
+ureq = "3.5.2"

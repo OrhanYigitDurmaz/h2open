@@ -1,12 +1,12 @@
 //! The Kasa / satış screen from the Stitch design (`code.flow.html`), built from
-//! stock gpui-component parts. Sample data only: nothing talks to the server.
+//! stock gpui-component parts. The user is real, the rest is sample data.
 
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonGroup, ButtonVariants as _},
     date_picker::{DatePicker, DatePickerState},
     h_flex,
@@ -22,6 +22,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use jiff::civil::Weekday;
 
+use crate::api::User;
 use crate::cart::{Cart, Category, Customer, Delivery, Payment, product_key, sample_catalog, sample_customers};
 use crate::format::{self, money, tr_contains};
 
@@ -38,7 +39,13 @@ const SCREENS: [(&str, IconName, &str); 7] = [
     ("Stok & depo", IconName::Boxes, "F8"),
 ];
 
+/// The user wants to log out.
+pub struct LogOut;
+
+impl EventEmitter<LogOut> for Counter {}
+
 pub struct Counter {
+    user: User,
     focus: FocusHandle,
     cart: Cart,
     customers: Vec<Customer>,
@@ -55,7 +62,7 @@ pub struct Counter {
 }
 
 impl Counter {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(user: User, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Müşteri ara: ad, telefon, adres"));
         let scan = cx.new(|cx| InputState::new(window, cx).placeholder("Barkod veya ürün adı"));
@@ -88,6 +95,7 @@ impl Counter {
 
         window.focus(&focus, cx);
         Self {
+            user,
             focus,
             cart: Cart::new(sample_catalog()),
             customers: sample_customers(),
@@ -281,19 +289,6 @@ impl Counter {
 
     // ---- Rendering -------------------------------------------------------
 
-    /// The window's own title bar: drag to move, double-click to maximize, and
-    /// the minimize, maximize and close buttons.
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        TitleBar::new().child(
-            h_flex()
-                .gap_2()
-                .text_sm()
-                .child(Icon::new(IconName::Droplet).small().text_color(cx.theme().primary))
-                .child(div().font_weight(FontWeight::BOLD).child("h2open"))
-                .child(div().text_color(cx.theme().muted_foreground).child(SCREENS[0].0)),
-        )
-    }
-
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let now = jiff::ZonedDateTime::now();
         let day = format::day_name(now.weekday().to_monday_zero_offset());
@@ -345,12 +340,23 @@ impl Counter {
                             .justify_center()
                             .bg(cx.theme().secondary)
                             .text_sm()
-                            .child("AY"),
+                            .child(format::initials(&self.user.name)),
                     )
                     .child(
-                        v_flex()
-                            .child(div().text_sm().child("Ahmet Yılmaz"))
-                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Kasiyer")),
+                        v_flex().child(div().text_sm().child(self.user.name.clone())).child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format::role_text(&self.user.roles)),
+                        ),
+                    )
+                    .child(
+                        Button::new("log-out")
+                            .ghost()
+                            .small()
+                            .icon(IconName::LogOut)
+                            .tooltip("Oturumu kapat")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LogOut))),
                     ),
             )
     }
@@ -952,22 +958,13 @@ impl Render for Counter {
             )
             .child(self.render_footer(cx));
 
-        v_flex()
+        h_flex()
             .id("counter")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.render_title_bar(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.render_sidebar(cx))
-                    .child(screen),
-            )
+            .child(self.render_sidebar(cx))
+            .child(screen)
     }
 }
 
