@@ -7,13 +7,13 @@ license = "AGPL-3.0-or-later"
 requires-python = ">=3.14"
 dependencies = [
     "alembic>=1.20.1",
-    "cryptography>=50.0.2",
-    "fastapi>=0.165.0",
-    "httpx2>=2.16.2",
+    "cryptography>=51.0.0",
+    "fastapi>=0.165.1",
+    "httpx2>=2.17.1",
     "psycopg[binary]>=3.3.9",
-    "pydantic-settings>=2.16.3",
+    "pydantic-settings>=2.16.4",
     "sqlalchemy[asyncio]>=2.1.9",
-    "uvicorn[standard]>=0.54.0",
+    "uvicorn[standard]>=0.55.0",
     "websockets>=17.4",
 ]
 
@@ -25,6 +25,11 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
 ]
+
+# Supply-chain delay: only resolve packages that have been public for a week,
+# so a compromised release has time to be caught and yanked first.
+[tool.uv]
+exclude-newer = "7 days"
 
 [tool.basedpyright]
 pythonVersion = "3.14"
