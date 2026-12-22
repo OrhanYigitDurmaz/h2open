@@ -1,0 +1,13 @@
+[package]
+name = "h2open"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+gpui = "0.3.0"
+gpui-component = "1.1.0"
+gpui-kit-assets = "1.1.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+jiff = "1.1.1"

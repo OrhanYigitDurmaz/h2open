@@ -1,67 +1,40 @@
-# Rules for the h2open desktop app (C++23, Qt 6 Widgets)
+# Rules for the h2open desktop app (Rust + GPUI)
 
-These rules hold for all code in `desktop/`. The compiler flags, clang-tidy,
-clazy and the sanitizers enforce most of them. Run `/verify desktop`
-(or the commands in `.claude/skills/verify/SKILL.md`) after every change.
+These rules hold for all code in `desktop/`. Run `/verify desktop` (or the
+commands in `.claude/skills/verify/SKILL.md`) after every change.
 
-## Ownership: the main source of Qt bugs
+## State
 
-- **Non-QObject types**: values, or `std::unique_ptr`. Never `new`/`delete`
-  by hand.
-- **QObjects**: owned by **either** their parent (`new QLabel(text, parent)`)
-  **or** a `QObjectPtr<T>` (`src/qtmemory.h`) with no parent. Never both.
-  Top-level windows have no parent, so they live in a `QObjectPtr`.
-- **Non-owning references to QObjects** that may outlive the object:
-  `QPointer<T>`, which becomes null when the object is destroyed.
-- Never delete a QObject from inside one of its own signals.
-  `QObjectPtr::reset()` uses `deleteLater()` for that.
+Only the Kasa / satış screen exists, on sample data: no login, no server
+calls, no incoming calls yet.
 
-## Types instead of nulls, exceptions and unions
+## Layout
 
-| Rust | C++ here |
-|---|---|
-| `Result<T, E>` | `std::expected<T, E>`, e.g. `parseSession` |
-| `Option<T>` | `std::optional<T>`, always checked before use |
-| `enum` with data | `std::variant` and `std::visit` |
-| `&[T]`, `&str` | `std::span`, `QSpan`, `QStringView`, `QAnyStringView` |
+- `src/main.rs`: fonts, theme and the one window.
+- `src/counter.rs`: the Kasa / satış screen, its keys and its title bar.
+- `src/cart.rs`: the receipt's rules and the sample data. No GPUI here.
+- `src/format.rs`: Turkish money, day names and text matching.
+- `assets/fonts/inter/`: Inter, one static file per weight. GPUI draws a
+  variable font at its default weight only, so do not swap in a variable one.
 
-- Functions that return a result or an error are `[[nodiscard]]`.
-- No exceptions for expected failures: network errors, bad input and
-  refusals are values (`std::expected`, or a failure signal).
-- No raw pointer arithmetic or indexing (`-Wunsafe-buffer-usage`). Data
-  from C (`argv`, libFuzzer) becomes a bounds-checked type in one place,
-  inside `#pragma clang unsafe_buffer_usage begin/end`.
+## Crates
 
-## Signals and slots
+- `gpui` and `gpui_platform` are the official crates from crates.io.
+  `gpui-component` pins the exact `gpui` version it is built on, so upgrade
+  these together. Do not add `gpui-kit` or the `gpui-pre-*` crates.
+- Use stock `gpui-component` widgets and theme colors; do not paint custom
+  ones.
 
-- Always use pointer-to-member syntax: `connect(a, &A::sig, b, &B::slot)`.
-  Never `SIGNAL()`/`SLOT()`.
-- Always pass a context object to a lambda connect, the object whose
-  lifetime the lambda depends on: `connect(a, &A::sig, this, [this] { … })`.
-- Pass small, trivially copyable types (such as `LoginFailure`) by value.
+## Code
 
-## Qt 6 idioms
-
-- Strings always say their encoding: `u"…"_s` with
-  `using namespace Qt::StringLiterals;` (`QT_NO_CAST_FROM_ASCII` is on).
-- Nothing deprecated up to Qt 6.8. Qt 5 APIs and macros
-  (`QT_STRICT_ITERATORS`, `QRegExp`, `qrand`, `QDesktopWidget`…) do not
-  exist here.
-- Use `Q_OBJECT` in every QObject subclass. Range-for over Qt containers uses a
-  `const` container (or `std::as_const`), so it does not detach.
-
-## Logic apart from the UI
-
-- Server calls, parsing and rules live in plain C++/Qt Core
-  (`h2open_api`: no widgets). They are unit-tested and run under
-  ASan/UBSan/TSan quickly.
-- Widgets only show data and turn input into calls. Tests drive them
-  through object names (`setObjectName`) with `QT_QPA_PLATFORM=offscreen`.
-- Anything that parses data from the network or from files gets a
-  libFuzzer harness in `fuzz/`, with seed inputs in `fuzz/corpus/<name>/`.
-
-## Locale
-
-- `main.cpp` sets the Turkish locale. Dates and numbers are shown through
-  `QLocale()` (e.g. `QLocale().toString(date, QLocale::LongFormat)`), never
-  hand-formatted.
+- Logic that can be tested without a window stays out of the views (as in
+  `cart.rs`), with tests next to it.
+- Money is an integer number of kuruş (`format::Kurus`). Format it with
+  `format::money`, never by hand. The interface is in Turkish.
+- Filled buttons take their color from `button_primary*`, not `primary`; set
+  both when changing the theme.
+- In a flex row, text beside a button needs `min_w_0()` or it pushes the
+  button out of its panel.
+- GNOME draws no title bar for Wayland apps, so the app draws its own
+  (`TitleBar`). X11 without a compositor uses the window manager's.
+- `cargo clippy` must pass without warnings.
