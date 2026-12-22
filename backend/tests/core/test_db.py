@@ -33,6 +33,18 @@ async def ping(session: SessionDep) -> dict[str, int]:
     return {"value": value}
 
 
+@router.post("/commit-fails")
+async def commit_fails(session: SessionDep) -> None:
+    """Break a constraint that Postgres only checks when committing."""
+    _ = await session.execute(
+        text("""
+            CREATE TEMP TABLE twice (value int UNIQUE DEFERRABLE INITIALLY DEFERRED)
+            ON COMMIT DROP
+        """)
+    )
+    _ = await session.execute(text("INSERT INTO twice VALUES (1), (1)"))
+
+
 @pytest.fixture
 def scratch(database: Database) -> None:
     """Create a throwaway table; the database fixture empties it after the test."""
@@ -72,6 +84,16 @@ def test_session_dependency_runs_queries(database: Database) -> None:
         response = client.get("/db/ping")
     assert response.status_code == HTTPStatus.OK
     assert response.json() == {"value": 1}
+
+
+def test_response_waits_for_the_commit(database: Database) -> None:
+    """A request whose commit fails is not reported as a success."""
+    app = create_app(
+        [Module(name="db", router=router)], event_bus=EventBus(), database=database
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/db/commit-fails")
+    assert response.status_code == HTTPStatus.INTERNAL_SERVER_ERROR
 
 
 @pytest.mark.usefixtures("scratch")

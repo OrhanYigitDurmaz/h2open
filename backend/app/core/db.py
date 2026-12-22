@@ -132,4 +132,6 @@ async def get_session(request: Request) -> AsyncGenerator[AsyncSession]:
         yield session  # ruff: ignore[yield-in-context-manager-in-async-generator]
 
 
-SessionDep = Annotated[AsyncSession, Depends(get_session)]
+# The function scope commits before the response is sent. FastAPI's default is after,
+# so a client could be told of a change that is not there yet, or never will be.
+SessionDep = Annotated[AsyncSession, Depends(get_session, scope="function")]
