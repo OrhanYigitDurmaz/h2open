@@ -5,9 +5,9 @@ commands in `.claude/skills/verify/SKILL.md`) after every change.
 
 ## State
 
-Logging in and out is real. Behind it is only the Kasa / satış screen, still
-on sample data: no products, customers, orders or incoming calls from the
-server yet.
+Logging in and out is real, and so are the products, prices and deposits.
+Behind the login is only the Kasa / satış screen. Its customers and calls are
+sample data, and orders are not sent: confirming one only says so.
 
 ## Layout
 
@@ -18,7 +18,9 @@ server yet.
 - `src/counter.rs`: the Kasa / satış screen and its keys.
 - `src/api.rs`: the server client. No GPUI here. The server is at
   `H2OPEN_SERVER_URL`, or `http://127.0.0.1:8000`.
-- `src/cart.rs`: the receipt's rules and the sample data. No GPUI here.
+- `src/catalog.rs`: the products, read from the server's answers, and finding
+  one by barcode, SKU or name. No GPUI here.
+- `src/cart.rs`: the receipt's rules and the sample customers. No GPUI here.
 - `src/format.rs`: Turkish money, day names, roles and text matching.
 - `assets/fonts/inter/`: Inter, one static file per weight. GPUI draws a
   variable font at its default weight only, so do not swap in a variable one.
@@ -46,7 +48,8 @@ server yet.
 - Filled buttons take their color from `button_primary*`, not `primary`; set
   both when changing the theme.
 - In a flex row, text beside a button needs `min_w_0()` or it pushes the
-  button out of its panel.
+  button out of its panel. Likewise a column that holds a scrolling list needs
+  `min_h_0()`, and so does everything around it.
 - GNOME draws no title bar for Wayland apps, so the app draws its own
   (`TitleBar`). X11 without a compositor uses the window manager's.
 - `cargo clippy` must pass without warnings.

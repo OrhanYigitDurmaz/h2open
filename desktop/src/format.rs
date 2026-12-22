@@ -20,6 +20,30 @@ pub fn money(amount: Kurus) -> String {
     format!("{sign}₺{grouped},{kurus:02}")
 }
 
+/// Keeps sums far from overflowing; no price at a till has more digits.
+const MAX_LIRA_DIGITS: usize = 9;
+
+/// Reads an amount as the server writes it, "1250.5" or "-3.10", rounding half
+/// up to kuruş.
+pub fn parse_amount(text: &str) -> Option<Kurus> {
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (lira, fraction) = match text.split_once('.') {
+        Some((_, "")) => return None,
+        Some(parts) => parts,
+        None => (text, ""),
+    };
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    if lira.is_empty() || lira.len() > MAX_LIRA_DIGITS || !digits(lira) || !digits(fraction) {
+        return None;
+    }
+    let place = |i: usize| fraction.as_bytes().get(i).map_or(0, |b| Kurus::from(b - b'0'));
+    let kurus = lira.parse::<Kurus>().ok()? * 100 + place(0) * 10 + place(1) + Kurus::from(place(2) >= 5);
+    Some(if negative { -kurus } else { kurus })
+}
+
 const DAYS: [&str; 7] = [
     "Pazartesi",
     "Salı",
@@ -98,6 +122,32 @@ mod tests {
         assert_eq!(money(5), "₺0,05");
         assert_eq!(money(123_456_789), "₺1.234.567,89");
         assert_eq!(money(-12_000), "-₺120,00");
+    }
+
+    #[test]
+    fn amounts_are_read_as_the_server_writes_them() {
+        assert_eq!(parse_amount("1250.5"), Some(125_050));
+        assert_eq!(parse_amount("-3.10"), Some(-310));
+        assert_eq!(parse_amount("7"), Some(700));
+        assert_eq!(parse_amount("0.995"), Some(100));
+        assert_eq!(parse_amount("0.9949"), Some(99));
+        for bad in [
+            "",
+            "-",
+            ".",
+            "5.",
+            ".5",
+            "1,5",
+            "1e3",
+            "+1",
+            "--1",
+            " 1",
+            "1.2.3",
+            "1234567890",
+            "٣",
+        ] {
+            assert_eq!(parse_amount(bad), None, "{bad}");
+        }
     }
 
     #[test]

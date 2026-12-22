@@ -1,4 +1,4 @@
-//! The h2open server: logging in and out. No GPUI here. Calls block, so the
+//! The h2open server: logging in and out, and the catalog. No GPUI here. Calls block, so the
 //! views run them on the background executor.
 
 use std::fmt;
@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use ureq::Agent;
+
+use crate::catalog::{Product, parse_catalog};
 
 /// Where the server is when `H2OPEN_SERVER_URL` is not set: this computer.
 const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8000";
@@ -21,7 +23,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Bounds what is read from one answer.
-const MAX_BODY: u64 = 1 << 20;
+const MAX_BODY: u64 = 16 << 20;
 
 /// The account behind a login.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +62,30 @@ impl fmt::Display for LoginError {
 }
 
 impl std::error::Error for LoginError {}
+
+/// Why a call after logging in did not work. The text is for the counter, so
+/// it is in Turkish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApiError {
+    /// The login expired or was ended: log in again.
+    LoggedOut,
+    /// No answer at all.
+    Unreachable,
+    /// The server answered something unexpected, with this HTTP status.
+    Server(u16),
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LoggedOut => f.write_str("Oturumun süresi doldu"),
+            Self::Unreachable => f.write_str("Sunucuya ulaşılamıyor"),
+            Self::Server(status) => write!(f, "Sunucudan beklenmeyen yanıt ({status})"),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 /// A connection to the server. It keeps the login's token: the views never
 /// see it.
@@ -111,16 +137,37 @@ impl Client {
             .map_err(|_| LoginError::Unreachable)?;
         let status = answer.status().as_u16();
         check_login_status(status)?;
-        let body = answer
-            .body_mut()
-            .with_config()
-            .limit(MAX_BODY)
-            .read_to_vec()
-            .map_err(|_| LoginError::Unreachable)?;
+        let body = read_body(&mut answer).ok_or(LoginError::Unreachable)?;
         // A 2xx answer that is not a login result.
         let (token, user) = parse_session(&body).ok_or(LoginError::Server(status))?;
         *self.lock() = Some(token);
         Ok(user)
+    }
+
+    /// The products on offer, with their prices and deposits.
+    pub fn catalog(&self) -> Result<Vec<Product>, ApiError> {
+        let container_types = self.get("/catalog/container-types")?;
+        let products = self.get("/catalog/products")?;
+        parse_catalog(&container_types, &products).ok_or(ApiError::Server(200))
+    }
+
+    fn get(&self, path: &str) -> Result<Vec<u8>, ApiError> {
+        let bearer = match &*self.lock() {
+            Some(token) => format!("Bearer {}", token.0),
+            None => return Err(ApiError::LoggedOut),
+        };
+        let mut answer = self
+            .agent
+            .get(format!("{}{path}", self.base_url))
+            .header("Accept", "application/json")
+            .header("Authorization", bearer)
+            .call()
+            .map_err(|_| ApiError::Unreachable)?;
+        match answer.status().as_u16() {
+            200..=299 => read_body(&mut answer).ok_or(ApiError::Unreachable),
+            401 => Err(ApiError::LoggedOut),
+            status => Err(ApiError::Server(status)),
+        }
     }
 
     /// Forgets the login. Hand the token to [`Self::end_login`], so the server
@@ -147,6 +194,11 @@ impl Client {
     fn lock(&self) -> MutexGuard<'_, Option<Token>> {
         self.token.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// `None` if the connection broke, or for more than any answer needs.
+fn read_body(answer: &mut ureq::http::Response<ureq::Body>) -> Option<Vec<u8>> {
+    answer.body_mut().with_config().limit(MAX_BODY).read_to_vec().ok()
 }
 
 /// This computer's name, shown in the user's list of logins.
@@ -266,6 +318,34 @@ mod tests {
         assert!(requests[0].contains(r#""username":"ayse""#));
         assert!(requests[1].starts_with("POST /auth/logout HTTP/1.1\r\n"));
         assert!(requests[1].to_lowercase().contains("authorization: bearer tok\r\n"));
+    }
+
+    #[test]
+    fn the_catalog_is_asked_for_with_the_token() {
+        let product = r#"[{"id":"1","name":"Erikli 19L","price":{"amount":"180.00","currency":"TRY"}}]"#;
+        let (client, server) = fake_server(vec![("200 OK", SESSION), ("200 OK", "[]"), ("200 OK", product)]);
+        assert_eq!(client.catalog(), Err(ApiError::LoggedOut));
+        client.login("ayse", "pw").expect("logged in");
+        assert_eq!(client.catalog().expect("a catalog")[0].price, Some(18_000));
+
+        let requests = server.join().expect("the server ran");
+        assert!(requests[1].starts_with("GET /catalog/container-types HTTP/1.1\r\n"));
+        assert!(requests[2].starts_with("GET /catalog/products HTTP/1.1\r\n"));
+        assert!(requests[2].to_lowercase().contains("authorization: bearer tok\r\n"));
+    }
+
+    #[test]
+    fn a_login_the_server_ended_is_told_apart_from_a_failure() {
+        let (client, server) = fake_server(vec![
+            ("200 OK", SESSION),
+            ("401 Unauthorized", ""),
+            ("500 Internal Server Error", ""),
+        ]);
+        client.login("ayse", "pw").expect("logged in");
+        assert_eq!(client.catalog(), Err(ApiError::LoggedOut));
+        assert_eq!(client.catalog(), Err(ApiError::Server(500)));
+        server.join().expect("the server ran");
+        assert_eq!(client.catalog(), Err(ApiError::Unreachable));
     }
 
     #[test]

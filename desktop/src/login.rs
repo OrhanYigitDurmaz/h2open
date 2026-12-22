@@ -31,8 +31,15 @@ pub struct Login {
 impl EventEmitter<LoggedIn> for Login {}
 
 impl Login {
-    /// `username` is who was logged in before, or empty.
-    pub fn new(client: Arc<Client>, username: &str, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `username` is who was logged in before, or empty; `error` is why they no
+    /// longer are, if they did not log out.
+    pub fn new(
+        client: Arc<Client>,
+        username: &str,
+        error: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let name = username.to_owned();
         let username = cx.new(|cx| InputState::new(window, cx).default_value(name.clone()));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -55,7 +62,7 @@ impl Login {
             client,
             username,
             password,
-            error: None,
+            error,
             attempt: None,
             _subscriptions: subscriptions,
         }

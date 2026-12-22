@@ -1,8 +1,9 @@
-//! h2open desktop app (GPUI): the Kasa / satış screen, behind a login. Its products,
-//! customers and calls are still sample data.
+//! h2open desktop app (GPUI): the Kasa / satış screen, behind a login. The products
+//! come from the server; customers and calls are still sample data.
 
 mod api;
 mod cart;
+mod catalog;
 mod counter;
 mod format;
 mod login;

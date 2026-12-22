@@ -1,116 +1,16 @@
 //! The receipt being put together at the counter, apart from the UI, and the
-//! sample data the prototype shows instead of calling the server.
+//! sample customers shown until they come from the server.
 
+use crate::catalog::Product;
 use crate::format::Kurus;
 
-#[derive(Clone, Debug)]
-pub struct Product {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub category: Category,
-    /// Price of one, VAT included.
-    pub price: Kurus,
-    /// Deposit for each returnable container it hands over (0 if none).
-    pub deposit: Kurus,
-}
+/// More of one thing than any sale has. Typed quantities stop here, so sums
+/// cannot overflow.
+const MAX_QUANTITY: u32 = 9_999;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Category {
-    Carboy,
-    Pack,
-    Pump,
-    Mineral,
-}
-
-impl Category {
-    pub const ALL: [Self; 4] = [Self::Carboy, Self::Pack, Self::Pump, Self::Mineral];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Carboy => "19L damacana",
-            Self::Pack => "Paket / pet",
-            Self::Pump => "Pompalar",
-            Self::Mineral => "Maden suyu",
-        }
-    }
-}
-
-/// The catalog the counter keys map onto: key `1` is the first product, `0` the tenth.
-pub fn sample_catalog() -> Vec<Product> {
-    use Category::{Carboy, Mineral, Pack, Pump};
-    vec![
-        Product {
-            id: "erikli19",
-            name: "Erikli 19L",
-            category: Carboy,
-            price: 18_000,
-            deposit: 25_000,
-        },
-        Product {
-            id: "hayat19",
-            name: "Hayat 19L",
-            category: Carboy,
-            price: 15_000,
-            deposit: 25_000,
-        },
-        Product {
-            id: "pinar19",
-            name: "Pınar 19L",
-            category: Carboy,
-            price: 16_500,
-            deposit: 25_000,
-        },
-        Product {
-            id: "saka19",
-            name: "Saka 19L",
-            category: Carboy,
-            price: 17_000,
-            deposit: 25_000,
-        },
-        Product {
-            id: "erikli05x12",
-            name: "Erikli 0,5L × 12",
-            category: Pack,
-            price: 9_000,
-            deposit: 0,
-        },
-        Product {
-            id: "hayat15x6",
-            name: "Hayat 1,5L × 6",
-            category: Pack,
-            price: 8_500,
-            deposit: 0,
-        },
-        Product {
-            id: "pinar5",
-            name: "Pınar 5L",
-            category: Pack,
-            price: 6_000,
-            deposit: 0,
-        },
-        Product {
-            id: "pompa-el",
-            name: "El pompası",
-            category: Pump,
-            price: 12_000,
-            deposit: 0,
-        },
-        Product {
-            id: "pompa-sarj",
-            name: "Şarjlı pompa",
-            category: Pump,
-            price: 45_000,
-            deposit: 0,
-        },
-        Product {
-            id: "beypazari6",
-            name: "Beypazarı maden suyu × 6",
-            category: Mineral,
-            price: 7_500,
-            deposit: 0,
-        },
-    ]
-}
+/// The product, by name, cannot be sold: it has no price.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoPrice(pub String);
 
 /// The key that adds the product at `index`: `1`…`9`, then `0`.
 pub fn product_key(index: usize) -> Option<char> {
@@ -200,53 +100,58 @@ impl Cart {
     }
 
     /// Adds `quantity` of a product to its line, or starts one, and selects it.
-    pub fn add(&mut self, product: usize, quantity: u32) {
-        if product >= self.products.len() || quantity == 0 {
-            return;
+    /// An unknown product is ignored, as a key may stand for none.
+    pub fn add(&mut self, product: usize, quantity: u32) -> Result<(), NoPrice> {
+        self.clear_quantity();
+        let Some(sold) = self.products.get(product) else {
+            return Ok(());
+        };
+        if sold.price.is_none() {
+            return Err(NoPrice(sold.name.clone()));
         }
+        let quantity = quantity.clamp(1, MAX_QUANTITY);
         let row = if let Some(row) = self.lines.iter().position(|l| l.product == product) {
-            self.lines[row].quantity += quantity;
+            self.lines[row].quantity = (self.lines[row].quantity + quantity).min(MAX_QUANTITY);
             row
         } else {
             self.lines.push(Line { product, quantity });
             self.lines.len() - 1
         };
         self.selected = Some(row);
-        self.pending = None;
-        self.digits.clear();
+        Ok(())
     }
 
     /// A digit key: with a pending quantity it picks the product, otherwise it
     /// is collected until `×` or [`Cart::flush_digits`].
-    pub fn digit(&mut self, key: char) {
-        if let Some(quantity) = self.pending {
-            if let Some(index) = key_index(key) {
-                self.add(index, quantity);
+    pub fn digit(&mut self, key: char) -> Result<(), NoPrice> {
+        match (self.pending, key_index(key)) {
+            (Some(quantity), Some(index)) => self.add(index, quantity),
+            (None, Some(_)) => {
+                self.digits.push(key);
+                Ok(())
             }
-            return;
-        }
-        if key.is_ascii_digit() {
-            self.digits.push(key);
+            (_, None) => Ok(()),
         }
     }
 
     /// `×`: the digits typed so far become the quantity for the next product key.
     pub fn times(&mut self) {
         if let Ok(n) = self.digits.parse::<u32>() {
-            self.pending = Some(n.max(1));
+            self.pending = Some(n.clamp(1, MAX_QUANTITY));
         }
         self.digits.clear();
     }
 
     /// No `×` followed the digits: they were a product key after all.
-    pub fn flush_digits(&mut self) {
+    pub fn flush_digits(&mut self) -> Result<(), NoPrice> {
         let digits = std::mem::take(&mut self.digits);
         let mut chars = digits.chars();
         if let (Some(key), None) = (chars.next(), chars.next())
             && let Some(index) = key_index(key)
         {
-            self.add(index, 1);
+            return self.add(index, 1);
         }
+        Ok(())
     }
 
     /// Esc: clears a typed quantity first; returns whether there was one.
@@ -273,7 +178,7 @@ impl Cart {
         let Some(row) = self.selected else { return };
         let Some(line) = self.lines.get_mut(row) else { return };
         if up {
-            line.quantity += 1;
+            line.quantity = (line.quantity + 1).min(MAX_QUANTITY);
         } else if line.quantity > 1 {
             line.quantity -= 1;
         } else {
@@ -301,32 +206,28 @@ impl Cart {
     }
 
     pub fn line_total(&self, line: &Line) -> Kurus {
-        self.products[line.product].price * Kurus::from(line.quantity)
+        self.products[line.product].price.unwrap_or(0) * Kurus::from(line.quantity)
     }
 
     pub fn goods(&self) -> Kurus {
         self.lines.iter().map(|l| self.line_total(l)).sum()
     }
 
-    /// Returnable containers handed over.
-    pub fn containers_out(&self) -> u32 {
-        self.lines
-            .iter()
-            .filter(|l| self.products[l.product].deposit > 0)
-            .map(|l| l.quantity)
-            .sum()
+    /// Per line, the containers handed over that have a deposit, and what it is.
+    fn containers_out(&self) -> impl Iterator<Item = (u32, Kurus)> {
+        self.lines.iter().filter_map(|line| {
+            let container = self.products[line.product].container?;
+            (container.deposit > 0).then_some((line.quantity * container.quantity, container.deposit))
+        })
     }
 
     /// Deposit for containers handed over and not matched by an empty back.
     pub fn deposits(&self) -> Kurus {
-        let mut unmatched = self.containers_out().saturating_sub(self.empties_back);
+        let out: u32 = self.containers_out().map(|(quantity, _)| quantity).sum();
+        let mut unmatched = out.saturating_sub(self.empties_back);
         let mut sum = 0;
-        for line in &self.lines {
-            let deposit = self.products[line.product].deposit;
-            if deposit == 0 || unmatched == 0 {
-                continue;
-            }
-            let charged = line.quantity.min(unmatched);
+        for (quantity, deposit) in self.containers_out() {
+            let charged = quantity.min(unmatched);
             unmatched -= charged;
             sum += deposit * Kurus::from(charged);
         }
@@ -387,9 +288,10 @@ pub fn sample_customers() -> Vec<Customer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{Container, tests::sample};
 
     fn cart() -> Cart {
-        Cart::new(sample_catalog())
+        Cart::new(sample())
     }
 
     #[test]
@@ -404,10 +306,10 @@ mod tests {
     #[test]
     fn quantity_then_times_then_product_key_adds_that_many() {
         let mut c = cart();
-        c.digit('3');
+        c.digit('3').unwrap();
         c.times();
         assert_eq!(c.pending, Some(3));
-        c.digit('1');
+        c.digit('1').unwrap();
         assert_eq!(
             c.lines,
             vec![Line {
@@ -421,10 +323,10 @@ mod tests {
     #[test]
     fn a_lone_digit_adds_one_of_that_product() {
         let mut c = cart();
-        c.digit('2');
-        c.flush_digits();
-        c.digit('2');
-        c.flush_digits();
+        c.digit('2').unwrap();
+        c.flush_digits().unwrap();
+        c.digit('2').unwrap();
+        c.flush_digits().unwrap();
         assert_eq!(
             c.lines,
             vec![Line {
@@ -437,14 +339,14 @@ mod tests {
     #[test]
     fn minus_on_a_single_item_removes_the_line() {
         let mut c = cart();
-        c.add(0, 1);
-        c.add(4, 2);
+        c.add(0, 1).unwrap();
+        c.add(2, 2).unwrap();
         c.move_selection(false);
         c.change_quantity(false);
         assert_eq!(
             c.lines,
             vec![Line {
-                product: 4,
+                product: 2,
                 quantity: 2
             }]
         );
@@ -454,8 +356,8 @@ mod tests {
     #[test]
     fn deposits_are_charged_only_for_containers_not_swapped() {
         let mut c = cart();
-        c.add(0, 3); // 3 × Erikli 19L
-        c.add(4, 1); // a pack, no deposit
+        c.add(0, 3).unwrap(); // 3 × Erikli 19L
+        c.add(2, 1).unwrap(); // a pack, no deposit
         c.empties_back = 2;
         assert_eq!(c.goods(), 3 * 18_000 + 9_000);
         assert_eq!(c.deposits(), 25_000);
@@ -465,10 +367,59 @@ mod tests {
     #[test]
     fn escape_clears_a_typed_quantity_before_anything_else() {
         let mut c = cart();
-        c.add(0, 1);
-        c.digit('4');
+        c.add(0, 1).unwrap();
+        c.digit('4').unwrap();
         assert!(c.clear_quantity());
         assert!(!c.clear_quantity());
         assert_eq!(c.lines.len(), 1);
+    }
+    #[test]
+    fn a_product_without_a_price_is_not_sold() {
+        let mut c = cart();
+        c.digit('2').unwrap();
+        c.times();
+        assert_eq!(c.digit('5'), Err(NoPrice("El pompası".into())));
+        assert!(c.lines.is_empty());
+        assert_eq!(c.pending, None);
+    }
+
+    #[test]
+    fn a_key_without_a_product_does_nothing() {
+        let mut c = cart();
+        c.digit('9').unwrap();
+        c.flush_digits().unwrap();
+        assert!(c.lines.is_empty());
+    }
+
+    #[test]
+    fn every_container_in_a_product_has_its_deposit() {
+        let mut products = sample();
+        products[0].container = Some(Container {
+            quantity: 24,
+            deposit: 500,
+        });
+        let mut c = Cart::new(products);
+        c.add(0, 2).unwrap();
+        assert_eq!(c.deposits(), 48 * 500);
+    }
+
+    #[test]
+    fn quantities_stop_before_sums_overflow() {
+        let mut products = sample();
+        products[0].price = Some(99_999_999_999);
+        products[0].container = Some(Container {
+            quantity: 100,
+            deposit: 99_999_999_999,
+        });
+        let mut c = Cart::new(products);
+        for digit in "4000000000".chars() {
+            c.digit(digit).unwrap();
+        }
+        c.times();
+        c.digit('1').unwrap();
+        c.add(0, u32::MAX).unwrap();
+        c.change_quantity(true);
+        assert_eq!(c.lines[0].quantity, MAX_QUANTITY);
+        assert!(c.total() > 0);
     }
 }

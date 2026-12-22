@@ -8,7 +8,7 @@ use gpui_component::{ActiveTheme as _, Icon, Sizable as _, TitleBar, h_flex, v_f
 use gpui_kit_assets::IconName;
 
 use crate::api::Client;
-use crate::counter::{Counter, LogOut};
+use crate::counter::{Counter, Leave};
 use crate::login::{LoggedIn, Login};
 
 enum Screen {
@@ -27,7 +27,7 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(client: Arc<Client>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (screen, subscription) = Self::login(&client, "", window, cx);
+        let (screen, subscription) = Self::login(&client, "", None, window, cx);
         Self {
             client,
             screen,
@@ -39,15 +39,16 @@ impl Shell {
     fn login(
         client: &Arc<Client>,
         username: &str,
+        error: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (Screen, Subscription) {
-        let login = cx.new(|cx| Login::new(client.clone(), username, window, cx));
+        let login = cx.new(|cx| Login::new(client.clone(), username, error, window, cx));
         let subscription = cx.subscribe_in(&login, window, |this, _, LoggedIn(user), window, cx| {
             this.username.clone_from(&user.username);
-            let counter = cx.new(|cx| Counter::new(user.clone(), window, cx));
-            this._subscription = cx.subscribe_in(&counter, window, |this, _, LogOut, window, cx| {
-                this.log_out(window, cx);
+            let counter = cx.new(|cx| Counter::new(this.client.clone(), user.clone(), window, cx));
+            this._subscription = cx.subscribe_in(&counter, window, |this, _, leave, window, cx| {
+                this.log_out(leave, window, cx);
             });
             this.screen = Screen::Counter(counter);
             cx.notify();
@@ -55,12 +56,16 @@ impl Shell {
         (Screen::Login(login), subscription)
     }
 
-    fn log_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn log_out(&mut self, leave: &Leave, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(token) = self.client.take_token() {
             let client = self.client.clone();
             cx.background_spawn(async move { client.end_login(&token) }).detach();
         }
-        (self.screen, self._subscription) = Self::login(&self.client, &self.username, window, cx);
+        let error = match leave {
+            Leave::LogOut => None,
+            Leave::LoggedOut => Some("Your login has expired. Log in again.".into()),
+        };
+        (self.screen, self._subscription) = Self::login(&self.client, &self.username, error, window, cx);
         cx.notify();
     }
 

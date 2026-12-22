@@ -1,6 +1,8 @@
 //! The Kasa / satış screen from the Stitch design (`code.flow.html`), built from
-//! stock gpui-component parts. The user is real, the rest is sample data.
+//! stock gpui-component parts. The user and the products are real;
+//! customers and calls are sample data, and orders are not sent yet.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -22,8 +24,9 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use jiff::civil::Weekday;
 
-use crate::api::User;
-use crate::cart::{Cart, Category, Customer, Delivery, Payment, product_key, sample_catalog, sample_customers};
+use crate::api::{ApiError, Client, User};
+use crate::cart::{Cart, Customer, Delivery, NoPrice, Payment, product_key, sample_customers};
+use crate::catalog::{Category, Found, Product, find};
 use crate::format::{self, money, tr_contains};
 
 /// How long a lone digit waits for `×` before it counts as a product key.
@@ -39,13 +42,27 @@ const SCREENS: [(&str, IconName, &str); 7] = [
     ("Stok & depo", IconName::Boxes, "F8"),
 ];
 
-/// The user wants to log out.
-pub struct LogOut;
+/// The counter is done.
+pub enum Leave {
+    /// The user wants to log out.
+    LogOut,
+    /// The server says they are logged out already.
+    LoggedOut,
+}
 
-impl EventEmitter<LogOut> for Counter {}
+impl EventEmitter<Leave> for Counter {}
+
+/// How far the products are.
+enum Loading {
+    Busy,
+    Done,
+    Failed(ApiError),
+}
 
 pub struct Counter {
+    client: Arc<Client>,
     user: User,
+    loading: Loading,
     focus: FocusHandle,
     cart: Cart,
     customers: Vec<Customer>,
@@ -62,7 +79,7 @@ pub struct Counter {
 }
 
 impl Counter {
-    pub fn new(user: User, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(client: Arc<Client>, user: User, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Müşteri ara: ad, telefon, adres"));
         let scan = cx.new(|cx| InputState::new(window, cx).placeholder("Barkod veya ürün adı"));
@@ -94,10 +111,12 @@ impl Counter {
         });
 
         window.focus(&focus, cx);
-        Self {
+        let mut this = Self {
+            client,
             user,
+            loading: Loading::Busy,
             focus,
-            cart: Cart::new(sample_catalog()),
+            cart: Cart::new(Vec::new()),
             customers: sample_customers(),
             customer: Some(0),
             category: None,
@@ -108,34 +127,82 @@ impl Counter {
             digit_timer: None,
             _clock: clock,
             _subscriptions: subscriptions,
-        }
+        };
+        this.load_products(cx);
+        this
+    }
+
+    /// Asks the server for the products. The receipt's lines point into them,
+    /// so this is only for a counter that has none yet.
+    fn load_products(&mut self, cx: &mut Context<Self>) {
+        self.loading = Loading::Busy;
+        cx.notify();
+        let client = self.client.clone();
+        let answer = cx.background_spawn(async move { client.catalog() });
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            // Logged out meanwhile: nobody is waiting for the products.
+            let _ = this.update(cx, |this, cx| {
+                this.loading = match answer {
+                    Ok(products) => {
+                        this.cart = Cart::new(products);
+                        Loading::Done
+                    }
+                    Err(error) => {
+                        if error == ApiError::LoggedOut {
+                            cx.emit(Leave::LoggedOut);
+                        }
+                        Loading::Failed(error)
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_scan(&mut self, state: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(event, InputEvent::PressEnter { .. }) {
-            return;
+        match event {
+            // The tiles show what matches.
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { .. } => {
+                let text = state.read(cx).value().trim().to_owned();
+                if !text.is_empty() && self.scanned(&text, window, cx) {
+                    state.update(cx, |s, cx| s.set_value("", window, cx));
+                    window.focus(&self.focus, cx);
+                }
+            }
+            _ => {}
         }
-        let text = state.read(cx).value().trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        let matches: Vec<usize> = (0..self.cart.products.len())
-            .filter(|&i| tr_contains(self.cart.products[i].name, &text) || self.cart.products[i].id == text)
-            .collect();
-        if let [only] = matches[..] {
-            let quantity = self.cart.pending.unwrap_or(1);
-            self.cart.add(only, quantity);
-            state.update(cx, |s, cx| s.set_value("", window, cx));
-            window.focus(&self.focus, cx);
-        } else {
-            let message = if matches.is_empty() {
-                format!("“{text}” bulunamadı")
-            } else {
-                format!("“{text}” {} ürünle eşleşti, daha fazla yazın", matches.len())
-            };
-            window.push_notification(Notification::warning(message), cx);
-        }
+    }
+
+    /// Adds the product a barcode, SKU or part of a name stands for. Returns
+    /// whether it was one.
+    fn scanned(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         cx.notify();
+        let message = match find(&self.cart.products, text) {
+            Found::One(product) => {
+                self.add(product, window, cx);
+                return true;
+            }
+            Found::Nothing => format!("“{text}” bulunamadı"),
+            Found::Many(count) => format!("“{text}” {count} ürünle eşleşti, daha fazla yazın"),
+        };
+        window.push_notification(Notification::warning(message), cx);
+        false
+    }
+
+    /// Adds as many of a product as were typed before it, or one.
+    fn add(&mut self, product: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let quantity = self.cart.pending.unwrap_or(1);
+        let added = self.cart.add(product, quantity);
+        Self::report(added, window, cx);
+    }
+
+    fn report(added: Result<(), NoPrice>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(NoPrice(name)) = added {
+            window.push_notification(Notification::warning(format!("{name} için fiyat girilmemiş")), cx);
+        }
     }
 
     fn typing(&self, window: &Window, cx: &App) -> bool {
@@ -178,15 +245,16 @@ impl Counter {
                 "h" => self.cart.payment = Payment::Transfer,
                 "v" => self.cart.payment = Payment::Credit,
                 "b" => self.hold(window, cx),
-                "r" => self.repeat_last_order(),
+                "r" => self.repeat_last_order(window, cx),
                 "u" => window.focus(&self.scan.read(cx).focus_handle(cx), cx),
                 _ => return,
             }
         } else if typed.len() == 1 && typed.as_bytes()[0].is_ascii_digit() {
             let digit = char::from(typed.as_bytes()[0]);
-            self.cart.digit(digit);
+            let added = self.cart.digit(digit);
+            Self::report(added, window, cx);
             if !self.cart.digits.is_empty() {
-                self.schedule_flush(cx);
+                self.schedule_flush(window, cx);
             }
         } else {
             match (key, typed) {
@@ -199,6 +267,7 @@ impl Counter {
                 (_, "+") => self.cart.change_quantity(true),
                 (_, "-") => self.cart.change_quantity(false),
                 ("delete", _) => self.cart.remove_selected(),
+                ("enter", _) if !self.cart.digits.is_empty() => self.enter_digits(window, cx),
                 ("enter", _) => self.commit(window, cx),
                 ("escape", _) => self.escape(window, cx),
                 _ => return,
@@ -208,14 +277,28 @@ impl Counter {
         cx.notify();
     }
 
-    fn schedule_flush(&mut self, cx: &mut Context<Self>) {
-        self.digit_timer = Some(cx.spawn(async move |this, cx| {
+    fn schedule_flush(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.digit_timer = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(DIGIT_WAIT).await;
-            let _ = this.update(cx, |this, cx| {
-                this.cart.flush_digits();
+            let _ = this.update_in(cx, |this, window, cx| {
+                let added = this.cart.flush_digits();
+                Self::report(added, window, cx);
                 cx.notify();
             });
         }));
+    }
+
+    /// Enter right after digits never closes the sale: one digit is a product
+    /// key, and more are a barcode, as a scanner types it.
+    fn enter_digits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.digit_timer = None;
+        if self.cart.digits.len() == 1 {
+            let added = self.cart.flush_digits();
+            Self::report(added, window, cx);
+        } else {
+            let code = std::mem::take(&mut self.cart.digits);
+            self.scanned(&code, window, cx);
+        }
     }
 
     fn toggle_delivery(&mut self) {
@@ -225,10 +308,8 @@ impl Counter {
         };
     }
 
-    fn repeat_last_order(&mut self) {
-        if self.customer.is_some() {
-            self.cart.add(0, 2);
-        }
+    fn repeat_last_order(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.push_notification("Son siparişler henüz sunucudan gelmiyor.", cx);
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -251,8 +332,7 @@ impl Counter {
         if self.cart.lines.is_empty() {
             return;
         }
-        self.cart.clear();
-        window.push_notification(Notification::info("Fiş #8812 bekletmeye alındı."), cx);
+        window.push_notification("Fiş bekletme henüz yok.", cx);
     }
 
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -260,15 +340,10 @@ impl Counter {
             return;
         }
         let total = money(self.cart.total());
-        let how = match self.cart.delivery {
-            Delivery::Courier => "kuryeye gönderildi",
-            Delivery::Counter => "kapatıldı",
-        };
-        let day = self.delivery_day.read(cx).date().format("%d.%m.%Y").unwrap_or_default();
-        let payment = self.cart.payment.label();
         self.cart.clear();
+        // Orders are not sent yet; do not let anyone think this one was.
         window.push_notification(
-            Notification::success(format!("Sipariş {how}: {total}, {}, teslim {day}", payment)),
+            Notification::warning(format!("Deneme: {total} tutarındaki sipariş sunucuya KAYDEDİLMEDİ.")),
             cx,
         );
     }
@@ -356,7 +431,7 @@ impl Counter {
                             .small()
                             .icon(IconName::LogOut)
                             .tooltip("Oturumu kapat")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LogOut))),
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Leave::LogOut))),
                     ),
             )
     }
@@ -545,12 +620,59 @@ impl Counter {
                             .small()
                             .label("Tekrarla")
                             .child(Kbd::label("Alt R"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.repeat_last_order();
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, window, cx| this.repeat_last_order(window, cx))),
                     ),
             )
+    }
+
+    fn render_tile(&self, index: usize, product: &Product, cx: &mut Context<Self>) -> Button {
+        let note = match product.container {
+            Some(container) if container.deposit > 0 => format!("depozito {}", money(container.deposit)),
+            Some(_) => "Emanetli".to_owned(),
+            None => product.sku.clone(),
+        };
+        Button::new(("product", index))
+            .outline()
+            .w(px(180.))
+            .h(px(84.))
+            .disabled(product.price.is_none())
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_start()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(product.name.clone()),
+                            )
+                            .children(product_key(index).map(|k| Kbd::label(k.to_string()))),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(product.price.map_or_else(|| "Fiyat yok".to_owned(), money)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(note),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.add(index, window, cx);
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }))
     }
 
     fn render_catalog(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -567,52 +689,39 @@ impl Counter {
             "Miktar: sayı ×".to_owned()
         };
 
-        let products = self
+        let search = self.scan.read(cx).value().trim().to_owned();
+        let tiles: Vec<_> = self
             .cart
             .products
             .iter()
             .enumerate()
-            .filter(|(_, p)| self.category.is_none_or(|c| p.category == c));
-        let tiles = div().flex().flex_wrap().gap_2().children(products.map(|(i, p)| {
-            Button::new(("product", i))
-                .outline()
-                .w(px(180.))
-                .h(px(84.))
+            .filter(|(_, p)| self.category.is_none_or(|c| p.category() == c) && p.matches(&search))
+            .map(|(i, p)| self.render_tile(i, p, cx))
+            .collect();
+        let muted = cx.theme().muted_foreground;
+        let tiles = match self.loading {
+            Loading::Done if !tiles.is_empty() => div().flex().flex_wrap().gap_2().children(tiles),
+            Loading::Done if self.cart.products.is_empty() => div().text_color(muted).child("Katalogda ürün yok"),
+            Loading::Done => div().text_color(muted).child("Eşleşen ürün yok"),
+            Loading::Busy => div().text_color(muted).child("Ürünler yükleniyor…"),
+            Loading::Failed(error) => v_flex()
+                .gap_2()
+                .items_start()
                 .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .items_start()
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(p.name),
-                                )
-                                .children(product_key(i).map(|k| Kbd::label(k.to_string()))),
-                        )
-                        .child(div().text_sm().child(money(p.price)))
-                        .when(p.deposit > 0, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(format!("depozito {}", money(p.deposit))),
-                            )
-                        }),
+                    div()
+                        .text_color(cx.theme().danger)
+                        .child(format!("Ürünler yüklenemedi: {error}")),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let quantity = this.cart.pending.unwrap_or(1);
-                    this.cart.add(i, quantity);
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }))
-        }));
+                .child(
+                    Button::new("retry-products")
+                        .outline()
+                        .label("Yeniden dene")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.load_products(cx);
+                            window.focus(&this.focus, cx);
+                        })),
+                ),
+        };
 
         v_flex()
             .flex_1()
@@ -645,8 +754,15 @@ impl Counter {
                     )
                     .child(div().text_sm().text_color(cx.theme().muted_foreground).child(pending)),
             )
-            .child(tiles)
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("tiles")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .child(tiles),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -681,7 +797,7 @@ impl Counter {
             TableRow::new()
                 .id(("line", line.product))
                 .when(self.cart.selected == Some(row), |r| r.bg(selected_bg))
-                .child(TableCell::new().child(p.name))
+                .child(TableCell::new().child(p.name.clone()))
                 .child(TableCell::new().text_right().child(line.quantity.to_string()))
                 .child(TableCell::new().text_right().child(money(self.cart.line_total(line))))
         });
@@ -729,15 +845,22 @@ impl Counter {
                             .child(format!("{} satır", self.cart.lines.len())),
                     ),
             )
-            .child(div().flex_1().child(if self.cart.lines.is_empty() {
+            .child(
                 div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("Fiş boş. Ürün tuşlarına (1–0) basın.")
-                    .into_any_element()
-            } else {
-                table.into_any_element()
-            }))
+                    .id("lines")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(if self.cart.lines.is_empty() {
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Fiş boş. Ürün tuşlarına (1–0) basın.")
+                            .into_any_element()
+                    } else {
+                        table.into_any_element()
+                    }),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -946,15 +1069,22 @@ impl Render for Counter {
             .h_full()
             .child(self.render_header(cx))
             .child(
-                v_flex().flex_1().p_3().gap_3().child(self.render_call(cx)).child(
-                    h_flex()
-                        .flex_1()
-                        .items_start()
-                        .gap_3()
-                        .child(self.render_customer(cx))
-                        .child(self.render_catalog(cx))
-                        .child(self.render_receipt(cx)),
-                ),
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .gap_3()
+                    .child(self.render_call(cx))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .items_start()
+                            .gap_3()
+                            .child(self.render_customer(cx))
+                            .child(self.render_catalog(cx))
+                            .child(self.render_receipt(cx)),
+                    ),
             )
             .child(self.render_footer(cx));
 
